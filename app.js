@@ -4,8 +4,9 @@
 // - データはこの端末の localStorage にのみ保存する（外部通信なし。index.html の CSP で禁止済み）
 // - 結果はCSVで書き出し、AirDrop等で集約する
 
-const APP_VERSION = "v40";
+const APP_VERSION = "v41";
 const BASE_KEY = "jitsugi-eval-v1";
+// 長押し＋ドラッグの並べ替え（v41）：学生一覧（全員の表示と「並べ替え・欠席・移動」）で、行を長押ししてから動かすと順番が入れ替わる。setupDragReorder。
 // ブース移動・未評価に戻す（v40）：「学生を追加」で他のブースから移ってきた学生に元の教員名を付ける。元のiPadでは「他ブースへ」で人数から外す。書き出しの「移動元の教員」列で集約ツールが自動採用する。
 // 評価中（確定前）の入力は「入力を取り消して未評価に戻す」で消せる。
 // 学年の切り替え（v39）：両学年を担当する教員のiPadで、名簿・評価・チェックリスト・教員名を学年ごとに別々に保存する。
@@ -596,7 +597,7 @@ function renderHome() {
     if (rosterEdit) {
       const id = esc(s.id);
       return `
-      <div class="row edit ${isOut(s) ? "is-absent" : ""}" data-st="${isOut(s) ? "absent" : st}">
+      <div class="row edit ${isOut(s) ? "is-absent" : ""}" data-idx="${i}" data-st="${isOut(s) ? "absent" : st}">
         <span class="row-no">${i + 1}</span>
         <span class="row-id">${id}</span>
         <span class="row-name">${esc(s.name)}${fromChip}</span>
@@ -611,7 +612,7 @@ function renderHome() {
       </div>`;
     }
     return `
-      <button class="row ${isOut(s) ? "is-absent" : ""}" data-st="${isOut(s) ? "absent" : st}" data-open="${esc(s.id)}">
+      <button class="row ${isOut(s) ? "is-absent" : ""}" data-idx="${i}" data-st="${isOut(s) ? "absent" : st}" data-open="${esc(s.id)}">
         <span class="row-no">${i + 1}</span>
         <span class="row-id">${esc(s.id)}</span>
         <span class="row-name">${esc(s.name)}${fromChip}</span>
@@ -651,10 +652,10 @@ function renderHome() {
           <div class="progress-bar"><span style="width:${n - offCount ? (done / (n - offCount)) * 100 : 0}%"></span></div>
           <div class="progress-text"><b>${done}</b> / ${n - offCount} 名 確定${offCount ? `<span class="muted">（${offText(absentCount, movedCount)}）</span>` : ""}</div>
         </div>` : ""}
-        ${rosterEdit ? `<p class="note">↑↓で順番を入れ替えます。遅れてきた学生は「最後へ」、受験しない学生は「欠席」、他の先生のブースへ移った学生は「他ブースへ」にしてください（どちらも人数から外れ、取り消せます）。${hasSessions() ? "午前・午後の境目をまたいで動かすと、移動先の時間帯に入ります。" : ""}</p>` : ""}
+        ${rosterEdit ? `<p class="note">行を長押ししてから動かすか、↑↓で順番を入れ替えます。遅れてきた学生は「最後へ」、受験しない学生は「欠席」、他の先生のブースへ移った学生は「他ブースへ」にしてください（どちらも人数から外れ、取り消せます）。${hasSessions() ? "午前・午後の境目をまたいで動かすと、移動先の時間帯に入ります。" : ""}</p>` : ""}
         <div class="btns filter" role="group" aria-label="学生の表示"><button class="btn small ${homeFilter==="all"?"primary":""}" data-home-filter="all">全員</button><button class="btn small ${homeFilter==="pending"?"primary":""}" data-home-filter="pending">未確定</button></div>
         ${!visible.length ? '<p>未確定の学生はいません。</p>' : ""}
-        <div class="list ${rosterEdit ? "editing" : ""}">
+        <div class="list ${rosterEdit ? "editing" : ""}" data-roster>
           <div class="row head ${rosterEdit ? "edit" : ""}">
             <span class="row-no">#</span><span class="row-id">学籍番号</span><span class="row-name">氏名</span>
             <span class="row-status">状態</span>${rosterEdit ? `<span class="row-ctl">操作</span>` : `<span class="row-score">得点</span><span class="row-pass">合否</span>`}
@@ -692,6 +693,16 @@ function renderHome() {
     list.splice(Math.max(0, Math.min(to, list.length)), 0, s);
     adoptSession(list.indexOf(s));
   })));
+  // 「未確定」の表示は並び順が違うので、長押しの並べ替えは全員の表示と編集中だけ
+  if (rosterEdit || homeFilter === "all") setupDragReorder(app.querySelector("[data-roster]"), (from, slot, session) => {
+    const list = state.students, to = slot > from ? slot - 1 : slot, s = list[from];
+    if (to === from && (!session || session === s.session)) return;
+    keepScroll(() => {
+      list.splice(from, 1);
+      list.splice(to, 0, s);
+      if (session) s.session = session; else adoptSession(to);
+    });
+  });
   app.querySelectorAll("[data-absent]").forEach((b) => b.addEventListener("click", async () => {
     const s = state.students[at(b.dataset.absent)];
     if (!s.absent && getEvalIfAny(s.id)?.status && getEvalIfAny(s.id).status !== "none" &&
@@ -715,6 +726,101 @@ function renderHome() {
   const lc = app.querySelector("[data-act=load-checklist]");
   if (lc) lc.onclick = importChecklist;
 }
+
+// 長押し＋ドラッグの並べ替え（v41）。長押しの前に指が動いたら、ふつうのスクロールとして扱う。
+const DRAG_HOLD_MS = 450, DRAG_SLOP = 10, DRAG_EDGE = 70;
+let drag = null;
+let swallowClick = false; // 離した直後のクリックで評価画面が開かないようにする
+function setupDragReorder(list, onDrop) {
+  if (!list) return;
+  list.addEventListener("pointerdown", (e) => {
+    if (drag) { if (e.pointerId !== drag.id) endDrag(false); return; } // 2本目の指で取り消す
+    if (e.button !== 0 || e.target.closest(".row-ctl")) return;
+    const row = e.target.closest(".row[data-idx]");
+    if (!row) return;
+    drag = { list, onDrop, row, id: e.pointerId, x0: e.clientX, y0: e.clientY, y: e.clientY, active: false };
+    drag.timer = setTimeout(startDrag, DRAG_HOLD_MS);
+  });
+}
+function startDrag() {
+  const d = drag, r = d.row.getBoundingClientRect();
+  d.active = true;
+  d.grab = d.y - r.top;
+  d.ghost = d.row.cloneNode(true);
+  d.ghost.classList.add("drag-ghost");
+  d.ghost.style.left = r.left + "px";
+  d.ghost.style.width = r.width + "px";
+  d.els = [...d.list.children].filter((el) => !el.classList.contains("head")); // 学生の行と、午前・午後の見出し
+  d.src = d.els.indexOf(d.row);
+  d.row.classList.add("drag-src");
+  d.list.classList.add("dragging");
+  document.body.append(d.ghost);
+  const tick = () => {
+    if (drag !== d) return;
+    // 画面の端の行を長押ししただけでは動かさず、端のほうへ指を動かしたときだけスクロールする
+    const dy = d.y < DRAG_EDGE && d.y < d.y0 - DRAG_SLOP ? -8 : d.y > window.innerHeight - DRAG_EDGE && d.y > d.y0 + DRAG_SLOP ? 8 : 0;
+    if (dy) window.scrollBy(0, dy);
+    showDrop(d);
+    d.raf = requestAnimationFrame(tick);
+  };
+  tick();
+}
+// 入る場所の候補。at＝d.els の何番目の前に入るか、center＝そこに空くすき間の中心（画面上の位置）。
+// 午前・午後の境目は、見出しの上（前の時間帯の最後）と下（次の時間帯の先頭）を分ける
+function dropSpots(d) {
+  const base = d.list.getBoundingClientRect().top - d.list.offsetTop, h = d.row.offsetHeight;
+  const center = (at, y) => base + y + (at <= d.src ? h / 2 : -h / 2);
+  let slot = 0;
+  const spots = d.els.map((el, at) => {
+    const spot = { at, slot, center: center(at, el.offsetTop) };
+    if (el.classList.contains("session")) spot.session = state.students[slot - 1]?.session; // 見出しの上
+    else {
+      if (d.els[at - 1]?.classList.contains("session")) spot.session = state.students[slot].session; // 見出しの下
+      slot++;
+    }
+    return spot;
+  }).filter((s) => s.slot || !d.els[s.at].classList.contains("session")); // 最初の見出しの上には入れない
+  const last = d.els[d.els.length - 1];
+  spots.push({ at: d.els.length, slot, center: center(d.els.length, last.offsetTop + last.offsetHeight) });
+  return spots;
+}
+// 持ち上げた行を指に合わせ、ほかの行をよけて入る場所を空ける
+function showDrop(d) {
+  d.ghost.style.top = d.y - d.grab + "px";
+  const h = d.row.offsetHeight, mid = d.y - d.grab + h / 2;
+  d.spot = dropSpots(d).reduce((a, b) => (Math.abs(b.center - mid) < Math.abs(a.center - mid) ? b : a));
+  d.els.forEach((el, k) => {
+    const dy = k > d.src && k < d.spot.at ? -h : k < d.src && k >= d.spot.at ? h : 0;
+    el.style.transform = dy ? `translateY(${dy}px)` : "";
+  });
+}
+function endDrag(drop) {
+  const d = drag;
+  if (!d) return;
+  drag = null;
+  clearTimeout(d.timer);
+  if (!d.active) return;
+  cancelAnimationFrame(d.raf);
+  if (drop) showDrop(d);
+  d.ghost.remove();
+  d.els.forEach((el) => { el.style.transform = ""; });
+  d.row.classList.remove("drag-src");
+  d.list.classList.remove("dragging");
+  swallowClick = true;
+  setTimeout(() => { swallowClick = false; }, 300);
+  if (drop) d.onDrop(Number(d.row.dataset.idx), d.spot.slot, d.spot.session);
+}
+window.addEventListener("pointermove", (e) => {
+  if (!drag || e.pointerId !== drag.id) return;
+  if (!drag.active && Math.hypot(e.clientX - drag.x0, e.clientY - drag.y0) > DRAG_SLOP) return endDrag(false);
+  drag.y = e.clientY;
+});
+window.addEventListener("pointerup", (e) => { if (drag && e.pointerId === drag.id) { drag.y = e.clientY; endDrag(true); } });
+window.addEventListener("pointercancel", (e) => { if (drag && e.pointerId === drag.id) endDrag(false); });
+document.addEventListener("visibilitychange", () => { if (document.hidden) endDrag(false); });
+document.addEventListener("touchmove", (e) => { if (drag?.active) e.preventDefault(); }, { passive: false }); // 動かしている間は画面をスクロールさせない
+document.addEventListener("contextmenu", (e) => { if (drag) e.preventDefault(); });
+document.addEventListener("click", (e) => { if (swallowClick) { swallowClick = false; e.preventDefault(); e.stopPropagation(); } }, true);
 
 function getEvalIfAny(id) {
   return state.evals[id] || null;

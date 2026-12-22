@@ -653,3 +653,9 @@ details > summary::-webkit-details-marker { display: none; }
 .from-box .note{margin:0;font-size:13px}
 .chip.from{background:#e6effa;color:#2b5d9c;font-size:12px;padding:1px 8px;vertical-align:2px;white-space:nowrap;text-decoration:none;display:inline-block}
 .row-status .chip{white-space:nowrap}
+
+/* 長押し＋ドラッグの並べ替え（v41） */
+.list[data-roster] .row { -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
+.list.dragging .row { transition: transform .15s; }
+.list.dragging .row.drag-src { opacity: 0; }
+.row.drag-ghost { position: fixed; z-index: 60; margin: 0; background: var(--surface); border: 1px solid var(--accent); border-radius: 10px; box-shadow: 0 6px 20px rgba(0, 0, 0, .25); pointer-events: none; }
