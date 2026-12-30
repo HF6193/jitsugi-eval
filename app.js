@@ -4,7 +4,7 @@
 // - データはこの端末の localStorage にのみ保存する（外部通信なし。index.html の CSP で禁止済み）
 // - 結果はCSVで書き出し、AirDrop等で集約する
 
-const APP_VERSION = "v42";
+const APP_VERSION = "v43";
 const BASE_KEY = "jitsugi-eval-v1";
 // 2つの画面（タブ）で開いたとき（v42）：別の画面が保存したら読み直して、いつも同じ中身を出す。読み直す前に入力したときは、
 // ほかの学生の入力なら両方残し、同じ所の入力なら保存せずに知らせる（黙って上書きしない）。takeOthers・syncFromOthers。1つの画面だけなら動きは変わらない。
@@ -83,7 +83,9 @@ function parseSaved(raw) {
 // 別の画面が変えたか（保存場所が空になっただけで、消去の印がなければ、変えたとは見ない）
 function changedElsewhere() {
   const raw = localStorage.getItem(storeKey());
-  return raw === null ? seenRaw !== null && localStorage.getItem(wipeKey()) !== seenWipe : raw !== seenRaw;
+  if (raw !== null) return raw !== seenRaw;
+  const wiped = localStorage.getItem(wipeKey());
+  return seenRaw !== null && !!wiped && wiped !== seenWipe; // 印まで消えているのは、保存場所が丸ごと空になったとき（手元を残す）
 }
 
 // 別の画面の保存を取り込む。この画面で変えたのが「いま採点している学生1人の入力」だけで、別の画面がその学生も
@@ -344,11 +346,12 @@ function touch(ev, quiet = false) {
 
 // メモを保存する。同じ学生が別の画面で変わっていたときも、書いた文は消さない
 function saveMemo(id, ev, text) {
-  const before = ev.memo;
+  const before = ev.memo, was = ev.status, who = (d) => JSON.stringify([d.checklist, d.students.find((x) => x.id === id)?.name]), same = who(state);
   ev.memo = text;
   if (touch(ev, true) || !persistence.ok) return;
   const now = state.students.some((x) => x.id === id && !isOut(x)) ? getEval(id) : null; // 読み直した後の評価
-  if (!now || now.status === "final") return alert(STALE + `\n保存していないメモ：${text}`);
+  // 別の画面で、名簿や試験が替わった・評価を消した・確定したときは、そこへ書かずに文だけを知らせる
+  if (!now || now.status === "final" || same !== who(state) || (was !== "none" && now.status === "none")) return alert(STALE + `\n保存していないメモ：${text}`);
   now.memo = now.memo && now.memo !== before && !text.includes(now.memo) ? now.memo + "\n" + text : text;
   touch(now);
   render();
@@ -630,7 +633,8 @@ async function restoreBackup() {
   delete restored.lastExport; // 復元後は改めて提出する。
   restored.dataRevision=(restored.dataRevision || 0)+1;
   restored.savedAt=new Date().toISOString();
-  if(!loadError && changedElsewhere()) { try { reloadSaved(); } catch {} return alert("復元していません：確かめている間に、別の画面で入力がありました。必要ならバックアップを保存してから、もう一度復元してください。"); }
+  if(changedElsewhere()) { if(loadError || persistence.ok) { try { reloadSaved(); loadError=""; } catch {} } return alert(  // 保存できていない入力がたまっているときは、読み直さずに手元を残す
+    "復元していません：確かめている間に、別の画面で入力がありました。必要ならバックアップを保存してから、もう一度復元してください。"); }
   try { const raw=JSON.stringify(restored); localStorage.setItem(storeKey(),raw); seenRaw=raw; }
   catch(e) { return alert("保存できないため復元を中止しました。元データは変更していません。\\n"+e.message); }
   state=parseSaved(seenRaw); loadError=""; observedSignature=dataSignature(); persistence={ok:true,at:state.savedAt};
@@ -1535,8 +1539,13 @@ function renderSettings() {
     render();
   });
   on("wipe", async () => {
+    const at0 = localStorage.getItem(storeKey());
     if (!(await confirmDialog(`${SLOTS[slot]}のデータを消去`, `<p>「${SLOTS[slot]}」の名簿・評価結果・設定だけを消去します。もう一方の学年のデータは残ります。<b>元に戻せません。</b><br>結果CSVの受領・集約、必要なバックアップの保存は済んでいますか？</p>`, "消去に進む", true))) return;
     if (!(await confirmDialog("最終確認", "<p>本当に消去しますか？</p>", "消去する", true))) return;
+    if (localStorage.getItem(storeKey()) !== at0) {
+      if (persistence.ok) { try { reloadSaved(); } catch {} }
+      return alert("消去していません：確かめている間に、別の画面で入力がありました。結果を書き出してから、もう一度消去してください。");
+    }
     try { localStorage.removeItem(storeKey()); seenWipe = new Date().toISOString(); localStorage.setItem(wipeKey(), seenWipe); } catch (e) { return alert("消去できませんでした：" + e.message); }
     state = blankState(); loadError = ""; seenRaw = null;
     observedSignature = dataSignature(); persistence = { ok: true, at: null };
