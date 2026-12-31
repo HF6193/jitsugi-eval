@@ -4,8 +4,11 @@
 // - データはこの端末の localStorage にのみ保存する（外部通信なし。index.html の CSP で禁止済み）
 // - 結果はCSVで書き出し、AirDrop等で集約する
 
-const APP_VERSION = "v43";
+const APP_VERSION = "v44";
 const BASE_KEY = "jitsugi-eval-v1";
+// 消去・復元・メモを守る（v43・v44）：消去と復元は、この画面で見えている内容が最新のときだけ行う（upToDate）。合わせられなかったメモは
+// 「保存していないメモ」から見直せる（このタブを閉じるまで）。保存データを読めない間は、設定の退避・復元だけを使える。新しい版が届いたら「開き直す」を出す。
+// 残る制約：2つの画面がまったく同時に保存したときは、後の保存が残る。
 // 2つの画面（タブ）で開いたとき（v42）：別の画面が保存したら読み直して、いつも同じ中身を出す。読み直す前に入力したときは、
 // ほかの学生の入力なら両方残し、同じ所の入力なら保存せずに知らせる（黙って上書きしない）。takeOthers・syncFromOthers。1つの画面だけなら動きは変わらない。
 // 長押し＋ドラッグの並べ替え（v41）：学生一覧（全員の表示と「並べ替え・欠席・移動」）で、行を長押ししてから動かすと順番が入れ替わる。setupDragReorder。
@@ -88,6 +91,31 @@ function changedElsewhere() {
   return seenRaw !== null && !!wiped && wiped !== seenWipe; // 印まで消えているのは、保存場所が丸ごと空になったとき（手元を残す）
 }
 
+// 保存場所が、消去していないのに空になったか
+function vanished() {
+  return seenRaw !== null && localStorage.getItem(storeKey()) === null && !changedElsewhere();
+}
+
+// 消去・復元をしてよいか：この画面で見えていた内容（shown）が、保存されている最新のものか。違えば読み直して知らせる
+function upToDate(what, shown) {
+  let raw;
+  try {
+    raw = localStorage.getItem(storeKey());
+    if (!changedElsewhere() && (raw === null || raw === shown)) return true;
+  } catch (e) {
+    alert(`${what}していません：端末の保存内容を読めません。開き直してから、もう一度操作してください。\n${e.message}`);
+    return false;
+  }
+  let msg;
+  if (!loadError && !persistence.ok) msg = "別の画面にも入力があります。設定からバックアップを保存し、この画面を開き直してください。"; // 読み直すと、保存できていない入力が消える
+  else {
+    try { reloadSaved(); msg = raw === null ? "別の画面で、すでに消去されています。" : "別の画面で入力がありました。最新の内容に読み直しました。確かめて、もう一度操作してください。"; }
+    catch (e) { msg = "別の画面で変わった内容を読めません。開き直してください。\n" + e.message; }
+  }
+  alert(`${what}していません：${msg}`);
+  return false;
+}
+
 // 別の画面の保存を取り込む。この画面で変えたのが「いま採点している学生1人の入力」だけで、別の画面がその学生も
 // 採点基準も変えていなければ、両方を残して true。それ以外は何も変えずに false。
 function takeOthers() {
@@ -111,8 +139,11 @@ function takeOthers() {
 function reloadSaved() {
   const raw = localStorage.getItem(storeKey());
   state = raw === null ? blankState() : parseSaved(raw); // 読めなければ例外（手元は変えない）
+  loadError = "";
   seenRaw = raw;
-  seenWipe = localStorage.getItem(wipeKey());
+  const wiped = localStorage.getItem(wipeKey());
+  if (raw === null && wiped !== seenWipe) clearLostMemos();
+  seenWipe = wiped;
   observedSignature = dataSignature();
   persistence = { ok: true, at: state.savedAt, error: "" };
   const st = state.students.find((x) => x.id === view.studentId);
@@ -124,7 +155,15 @@ function reloadSaved() {
 
 // 別の画面の保存を、手が空いているときに取り込む（入力中・確認の窓・並べ替えの途中・未保存の入力があるときは触らない）
 function syncFromOthers() {
-  if (loadError || !persistence.ok || drag || dlg.open) return;
+  if (drag || dlg.open) return;
+  if (loadError) { // 読めない間は入力を受け付けていないので、別の画面で直ったらそのまま読み直してよい
+    try { if (localStorage.getItem(storeKey()) !== seenRaw) reloadSaved(); } catch (e) { console.error(e); }
+    return;
+  }
+  if (!persistence.ok) return;
+  try {
+    if (vanished()) { persistence = { ok: false, error: "端末の保存内容が消えています。「再保存」を押してください。" }; return updateSaveBadge(); }
+  } catch (e) { return console.error(e); }
   if (/^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement?.tagName || "")) return;
   const name = app.querySelector("#s-teacher");
   if (name && name.value !== state.teacher) return;
@@ -160,6 +199,7 @@ function save(quiet = false) {
     const raw = JSON.stringify({ ...state, savedAt: at });
     localStorage.setItem(storeKey(), raw);
     seenRaw = raw;
+    seenWipe = localStorage.getItem(wipeKey());
     state.savedAt = at;
     persistence = { ok: true, at, error: "" };
     updateSaveBadge();
@@ -339,24 +379,45 @@ function getEval(id) {
 }
 
 function touch(ev, quiet = false) {
-  if (ev.status === "none") { ev.status = "draft"; ev.teacher = state.teacher; }
+  if (ev.status === "none") { ev.status = "draft"; ev.teacher = state.teacher; ev.startedAt = new Date().toISOString(); } // startedAt：採点をやり直したかを見分ける印
   ev.updatedAt = new Date().toISOString();
   return save(quiet);
 }
 
 // メモを保存する。同じ学生が別の画面で変わっていたときも、書いた文は消さない
 function saveMemo(id, ev, text) {
-  const before = ev.memo, was = ev.status, who = (d) => JSON.stringify([d.checklist, d.students.find((x) => x.id === id)?.name]), same = who(state);
+  const before = ev.memo || "", was = ev.status, born = ev.startedAt, who = (d) => JSON.stringify([d.checklist, d.students.find((x) => x.id === id)?.name]), same = who(state);
   ev.memo = text;
   if (touch(ev, true) || !persistence.ok) return;
   const now = state.students.some((x) => x.id === id && !isOut(x)) ? getEval(id) : null; // 読み直した後の評価
   // 別の画面で、名簿や試験が替わった・評価を消した・確定したときは、そこへ書かずに文だけを知らせる
-  if (!now || now.status === "final" || same !== who(state) || (was !== "none" && now.status === "none")) return alert(STALE + `\n保存していないメモ：${text}`);
-  now.memo = now.memo && now.memo !== before && !text.includes(now.memo) ? now.memo + "\n" + text : text;
+  if (!now || now.status === "final" || same !== who(state) || (was !== "none" && (now.status === "none" || now.startedAt !== born))) return loseMemo(id, text);
+  const theirs = now.memo || "";
+  if (theirs === before || theirs === text) now.memo = text;
+  else if (text.startsWith(before)) now.memo = [theirs, text.slice(before.length)].filter(Boolean).join("\n"); // 相手の直しを生かし、ここで書き足した分だけを足す
+  else { render(); return loseMemo(id, text); } // どちらも前の文を書き換えた：相手の文を残し、こちらの文は見直せるようにする
   touch(now);
   render();
   const box = app.querySelector("#memo");
   if (box) { box.focus(); box.setSelectionRange(box.value.length, box.value.length); }
+}
+
+// 保存しなかったメモ。このタブを閉じるまで、見直して写せる
+function lostMemos() { try { return JSON.parse(sessionStorage.getItem(storeKey() + "-memos")) || []; } catch { return []; } }
+function clearLostMemos() { try { sessionStorage.removeItem(storeKey() + "-memos"); } catch {} }
+function loseMemo(id, text) {
+  let kept = false;
+  if (text.trim()) try { sessionStorage.setItem(storeKey() + "-memos", JSON.stringify([...lostMemos(), { id, text }].slice(-20))); kept = true; } catch {}
+  updateSaveBadge();
+  alert(STALE + `\n保存していないメモ：${text}${kept ? "\n（後からも、画面の「保存していないメモ」で見られます）" : ""}`);
+}
+async function showLostMemos() {
+  const name = (id) => state.students.find((x) => x.id === id)?.name || "";
+  const del = await openDialog(`
+    <h2>保存していないメモ</h2>
+    <div class="dlg-body form">${lostMemos().map((m) => `<p><b>${esc(m.id)} ${esc(name(m.id))}</b></p><textarea rows="3" readonly>${esc(m.text)}</textarea>`).join("")}</div>
+    <div class="dlg-actions"><button class="btn" data-dlg="cancel">閉じる</button><button class="btn" data-dlg="ok">一覧から消す</button></div>`, () => true);
+  if (del) { clearLostMemos(); updateSaveBadge(); }
 }
 
 // ---------- ユーティリティ ----------
@@ -576,6 +637,10 @@ function dataSignature() {
   return JSON.stringify([state.teacher,state.checklist,state.students,Object.fromEntries(Object.entries(state.evals).filter(([,e])=>e.status!=="none"))]);
 }
 function saveStatusHTML() {
+  const n = lostMemos().length;
+  return saveStateHTML() + (n ? `<button class="btn small" data-lost-memos>保存していないメモ ${n}件</button>` : "");
+}
+function saveStateHTML() {
   if (loadError) return `<div class="warn-text">${esc(loadError)}</div>`;
   if (view.name === "eval") return `<span class="${persistence.ok ? "muted" : "warn-text"}">${persistence.ok ? "保存済み" : "未保存：端末への保存に失敗しています"}</span>${persistence.ok ? "" : '<button class="btn small" data-retry-save>再保存</button>'}`;
   const last = view.name === "home" ? state.lastExport : null;
@@ -617,6 +682,8 @@ async function exportBackup() {
   return shareFile(`実技評価バックアップ_${SLOTS[slot]}_${stamp()}.json`,JSON.stringify(data,null,2),"application/json");
 }
 async function restoreBackup() {
+  const shown = seenRaw;
+  if(!upToDate("復元",shown)) return;
   const file = await pickFile(".json,application/json");
   if(!file) return;
   let payload;
@@ -628,15 +695,15 @@ async function restoreBackup() {
     if(payload.slot!==slot) throw new Error(`このバックアップは「${SLOTS[payload.slot]}」のものです。設定で「${SLOTS[payload.slot]}」に切り替えてから復元してください。`);
   } catch(e) { return alert("復元していません："+e.message); }
   const d=payload.state;
+  if(!upToDate("復元",shown)) return; // ファイルを選んでいる間に、別の画面が変えていないか
   if(!(await confirmDialog("バックアップから復元",`<p>作成：${esc(payload.createdAt)}／保存元：${esc(SLOTS[payload.slot])}</p><p>試験：${esc(d.checklist?.title || "未設定")}／版：${esc(d.checklist?.version || "なし")}／学生：${d.students.length}名／教員：${esc(d.teacher)}</p><p><b>現在の「${SLOTS[slot]}」の内容を置き換えます。</b>必要な現データは先にバックアップしてください。他の保存場所は変わりません。</p>`,"この内容で復元する",true))) return;
   const restored=Object.assign(blankState(),d);
   delete restored.lastExport; // 復元後は改めて提出する。
   restored.dataRevision=(restored.dataRevision || 0)+1;
   restored.savedAt=new Date().toISOString();
-  if(changedElsewhere()) { if(loadError || persistence.ok) { try { reloadSaved(); loadError=""; } catch {} } return alert(  // 保存できていない入力がたまっているときは、読み直さずに手元を残す
-    "復元していません：確かめている間に、別の画面で入力がありました。必要ならバックアップを保存してから、もう一度復元してください。"); }
-  try { const raw=JSON.stringify(restored); localStorage.setItem(storeKey(),raw); seenRaw=raw; }
-  catch(e) { return alert("保存できないため復元を中止しました。元データは変更していません。\\n"+e.message); }
+  if(!upToDate("復元",shown)) return;
+  try { const raw=JSON.stringify(restored); localStorage.setItem(storeKey(),raw); seenRaw=raw; seenWipe=localStorage.getItem(wipeKey()); }
+  catch(e) { return alert("保存できないため復元を中止しました。元データは変更していません。\n"+e.message); }
   state=parseSaved(seenRaw); loadError=""; observedSignature=dataSignature(); persistence={ok:true,at:state.savedAt};
   go("home");
 }
@@ -1539,14 +1606,17 @@ function renderSettings() {
     render();
   });
   on("wipe", async () => {
-    const at0 = localStorage.getItem(storeKey());
+    const shown = seenRaw; // この画面で見えている内容。別の画面が変えていたら、消さずに読み直す
+    if (!upToDate("消去", shown)) return;
     if (!(await confirmDialog(`${SLOTS[slot]}のデータを消去`, `<p>「${SLOTS[slot]}」の名簿・評価結果・設定だけを消去します。もう一方の学年のデータは残ります。<b>元に戻せません。</b><br>結果CSVの受領・集約、必要なバックアップの保存は済んでいますか？</p>`, "消去に進む", true))) return;
-    if (!(await confirmDialog("最終確認", "<p>本当に消去しますか？</p>", "消去する", true))) return;
-    if (localStorage.getItem(storeKey()) !== at0) {
-      if (persistence.ok) { try { reloadSaved(); } catch {} }
-      return alert("消去していません：確かめている間に、別の画面で入力がありました。結果を書き出してから、もう一度消去してください。");
-    }
-    try { localStorage.removeItem(storeKey()); seenWipe = new Date().toISOString(); localStorage.setItem(wipeKey(), seenWipe); } catch (e) { return alert("消去できませんでした：" + e.message); }
+    if (!(await confirmDialog("最終確認", `<p>「${SLOTS[slot]}」を本当に消去しますか？</p><p>${esc(peekSlot(slot))}</p>`, "消去する", true))) return;
+    if (!upToDate("消去", shown)) return;
+    // 印を先に付ける（消した後で付け損ねると、ほかの画面が古い内容を保存し直してしまう）
+    const mark = new Date().toISOString(); let marked = true;
+    try { localStorage.setItem(wipeKey(), mark); } catch { marked = false; } // 空きがないときは、消してから付ける
+    try { localStorage.removeItem(storeKey()); } catch (e) { return alert("消去できませんでした：" + e.message); }
+    if (!marked) try { localStorage.setItem(wipeKey(), mark); } catch {}
+    seenWipe = mark; clearLostMemos();
     state = blankState(); loadError = ""; seenRaw = null;
     observedSignature = dataSignature(); persistence = { ok: true, at: null };
     go("home");
@@ -1640,6 +1710,7 @@ function offlineBadge(long = false) {
   const d = offline.detail ? `（${esc(offline.detail)}）` : "";
   switch (offline.state) {
     case "ready": return `<span class="chip ok">✓ オフライン準備完了</span>`;
+    case "update": return `<span class="chip warn">新しい版があります</span> <button class="btn small" data-reopen>開き直す</button>`;
     case "pending": return `<span class="chip warn">オフライン準備中…</span>${long ? ` ネットにつないだままお待ちください${d}` : ""}`;
     case "error": return `<span class="chip err">オフライン準備エラー</span>${long ? ` ${d}` : ""}`;
     case "unsupported": return `<span class="chip">オフライン非対応</span>${long ? ` ${d}` : ""}`;
@@ -1661,7 +1732,9 @@ async function checkOffline() {
       for (const f of OFFLINE_FILES) {
         if (!(await caches.match(new URL(f, location.href).href, { ignoreSearch: true }))) missing.push(f);
       }
-      if (reg && reg.active && !missing.length) next = { state: "ready", detail: "" };
+      const newest = Math.max(0, ...(await caches.keys()).map((k) => +(/^jitsugi-eval-v(\d+)$/.exec(k)?.[1] || 0))); // sw.js の保存場所の名前に版が入っている
+      if (reg && reg.active && !reg.installing && !missing.length && newest > +APP_VERSION.slice(1)) next = { state: "update", detail: "" };
+      else if (reg && reg.active && !missing.length) next = { state: "ready", detail: "" };
       else next = { state: "pending", detail: !reg ? "登録待ち" : !reg.active ? "取り込み中" : `未保存：${missing.join("、")}` };
     }
   } catch (e) {
@@ -1684,9 +1757,13 @@ function go(name, studentId = null) {
 }
 
 function render() {
+  if (loadError) view = { name: "settings", studentId: null }; // 読めない間に受けた入力は保存できないので、退避・復元・消去・学年の切り替えだけを使えるようにする
   if (view.name === "eval") renderEval();
   else if (view.name === "settings") renderSettings();
   else renderHome();
+  if (loadError) app.querySelectorAll("input,select,textarea,button").forEach((el) => {
+    if (!el.matches("[data-act=backup],[data-act=restore],[data-act=wipe],[data-act=offline-check],[data-slot-go]")) el.disabled = true;
+  });
 }
 
 // 画面を描くたびに、学年の帯を先頭に付ける（採点画面は見出しの印と色の線で示す）
@@ -1714,6 +1791,7 @@ if ("serviceWorker" in navigator && location.protocol !== "file:") {
     .then(() => checkOffline())
     .catch((e) => { swError = `${e.name}: ${e.message}`; checkOffline(); });
   navigator.serviceWorker.addEventListener("controllerchange", () => checkOffline());
+  navigator.serviceWorker.addEventListener("controllerchange", () => setTimeout(checkOffline, 1500)); // 切り替わった直後は、まだ取り込み中のことがある
 }
 checkOffline();
 
@@ -1722,6 +1800,14 @@ window.addEventListener("storage", (e) => { if (e.key === storeKey() || e.key ==
 document.addEventListener("visibilitychange", () => { if (!document.hidden) syncFromOthers(); });
 window.addEventListener("pageshow", () => syncFromOthers());
 window.addEventListener("focus", () => syncFromOthers());
+
+document.addEventListener("click", (e) => {
+  if (e.target.closest("[data-lost-memos]")) showLostMemos();
+  else if (e.target.closest("[data-reopen]")) {
+    if (!loadError && !persistence.ok) return alert("保存できていない入力があります。先に「再保存」か、設定からバックアップを保存してください。");
+    location.reload();
+  }
+});
 
 // 折りたたみ欄は使わない：見出し（summary）を押しても閉じないようにする
 document.addEventListener("click", (e) => {
